@@ -1,0 +1,687 @@
+import React, { useState, useEffect } from 'react';
+import { 
+  ShoppingCart, Plus, X, MapPin, Sparkles, 
+  Image as ImageIcon, Link as LinkIcon, ExternalLink, 
+  Tag, Loader2, Trash2, Cloud, Pencil, Hash, Copy, Check, Bot, Settings, Save
+} from 'lucide-react';
+
+// --- Firebase 初始化 ---
+// ⚠️ 部署準備：請將這裡的 firebaseConfig 替換為你自己在 Firebase Console 申請的真實設定！
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, doc, setDoc, deleteDoc, updateDoc, onSnapshot } from 'firebase/firestore';
+
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'my-shopping-app';
+
+export default function App() {
+  // 應用程式狀態
+  const [user, setUser] = useState(null);
+  const [items, setItems] = useState([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [activeCategory, setActiveCategory] = useState('全部');
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [editingItemId, setEditingItemId] = useState(null);
+  const [listId, setListId] = useState('');
+  const [copied, setCopied] = useState(false);
+
+  // 分類狀態與管理
+  const [categories, setCategories] = useState(['衣服', '食物', '護膚保養', '遊戲', '旅行用品', '其他']);
+  const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [categoryToEdit, setCategoryToEdit] = useState(null);
+  const [editCategoryInputValue, setEditCategoryInputValue] = useState('');
+
+  // 新增的 AI 狀態
+  const [isAutoCategorizing, setIsAutoCategorizing] = useState(false);
+  const [listInsights, setListInsights] = useState(null);
+  const [isFetchingInsights, setIsFetchingInsights] = useState(false);
+
+  // 新增項目表單狀態
+  const [newItem, setNewItem] = useState({
+    name: '',
+    category: '',
+    link: '',
+    image: '',
+    location: ''
+  });
+
+  // 1. 初始化 Firebase Auth
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Authentication error:", error);
+      }
+    };
+    initAuth();
+
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      if (!currentUser) setIsLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  // 2. 處理網址 Hash (取得或產生清單 ID)
+  useEffect(() => {
+    const getListId = () => {
+      const hash = window.location.hash.replace('#', '');
+      if (hash && hash.length > 2) return hash;
+      
+      const newHash = Math.random().toString(36).substring(2, 8).toUpperCase();
+      window.location.hash = newHash;
+      return newHash;
+    };
+
+    const handleHashChange = () => {
+      setListId(getListId());
+    };
+
+    setListId(getListId());
+    window.addEventListener('hashchange', handleHashChange);
+    return () => window.removeEventListener('hashchange', handleHashChange);
+  }, []);
+
+  // 3. 監聽 Firestore 資料 (物品與分類設定)
+  useEffect(() => {
+    if (!user || !listId) return;
+
+    // 監聽物品
+    const itemsRef = collection(db, 'artifacts', appId, 'public', 'data', `list_${listId}`);
+    const unsubscribeItems = onSnapshot(itemsRef, (snapshot) => {
+      const fetchedItems = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }));
+      fetchedItems.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+      setItems(fetchedItems);
+      setIsLoading(false);
+    });
+
+    // 監聽自訂分類 (確保路徑為 6 段偶數)
+    const settingsRef = doc(db, 'artifacts', appId, 'public', 'data', 'settings', listId);
+    const unsubscribeSettings = onSnapshot(settingsRef, (docSnap) => {
+      if (docSnap.exists() && docSnap.data().categories) {
+        setCategories(docSnap.data().categories);
+      }
+    });
+
+    return () => {
+      unsubscribeItems();
+      unsubscribeSettings();
+    };
+  }, [user, listId]);
+
+  // 同步分類至 Firestore
+  const saveCategoriesToDB = async (newCategories) => {
+    if (!listId) return;
+    const settingsRef = doc(db, 'artifacts', appId, 'public', 'data', 'settings', listId);
+    await setDoc(settingsRef, { categories: newCategories }, { merge: true });
+  };
+
+  // --- 分類管理邏輯 ---
+  const handleAddCategory = () => {
+    const trimmed = newCategoryName.trim();
+    if (!trimmed || categories.includes(trimmed)) return;
+    const updated = [...categories, trimmed];
+    setCategories(updated);
+    saveCategoriesToDB(updated);
+    setNewCategoryName('');
+  };
+
+  const handleDeleteCategory = (catToDelete) => {
+    const updated = categories.filter(c => c !== catToDelete);
+    setCategories(updated);
+    saveCategoriesToDB(updated);
+    
+    // 將使用此分類的物品移至「未分類」
+    items.forEach(item => {
+      if (item.category === catToDelete) {
+        const itemRef = doc(db, 'artifacts', appId, 'public', 'data', `list_${listId}`, item.id);
+        updateDoc(itemRef, { category: '未分類' });
+      }
+    });
+    if (activeCategory === catToDelete) setActiveCategory('全部');
+  };
+
+  const startEditCategory = (cat) => {
+    setCategoryToEdit(cat);
+    setEditCategoryInputValue(cat);
+  };
+
+  const handleSaveEditCategory = (oldName) => {
+    const trimmed = editCategoryInputValue.trim();
+    if (!trimmed || (trimmed !== oldName && categories.includes(trimmed))) {
+      setCategoryToEdit(null);
+      return;
+    }
+    
+    const updated = categories.map(c => c === oldName ? trimmed : c);
+    setCategories(updated);
+    saveCategoriesToDB(updated);
+
+    // 同步更新所有關聯物品的分類名稱
+    items.forEach(item => {
+      if (item.category === oldName) {
+        const itemRef = doc(db, 'artifacts', appId, 'public', 'data', `list_${listId}`, item.id);
+        updateDoc(itemRef, { category: trimmed });
+      }
+    });
+
+    if (activeCategory === oldName) setActiveCategory(trimmed);
+    setCategoryToEdit(null);
+  };
+
+  // --- 圖片上傳 ---
+  const handleImageUpload = (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const img = new Image();
+        img.onload = () => {
+          const canvas = document.createElement('canvas');
+          const MAX_WIDTH = 800;
+          const MAX_HEIGHT = 800;
+          let width = img.width;
+          let height = img.height;
+
+          if (width > height) {
+            if (width > MAX_WIDTH) { height *= MAX_WIDTH / width; width = MAX_WIDTH; }
+          } else {
+            if (height > MAX_HEIGHT) { width *= MAX_HEIGHT / height; height = MAX_HEIGHT; }
+          }
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, width, height);
+          const compressedBase64 = canvas.toDataURL('image/jpeg', 0.7);
+          setNewItem({ ...newItem, image: compressedBase64 });
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  // --- 物品管理邏輯 ---
+  const openAddModal = () => {
+    setNewItem({ name: '', category: categories[0] || '未分類', link: '', image: '', location: '' });
+    setEditingItemId(null);
+    setIsModalOpen(true);
+  };
+
+  const openEditModal = (item) => {
+    setNewItem({
+      name: item.name,
+      category: item.category || (categories[0] || '未分類'),
+      link: item.link || '',
+      image: item.image || '',
+      location: item.location || ''
+    });
+    setEditingItemId(item.id);
+    setIsModalOpen(true);
+  };
+
+  const closeModal = () => {
+    setIsModalOpen(false);
+    setTimeout(() => {
+      setEditingItemId(null);
+      setNewItem({ name: '', category: categories[0] || '未分類', link: '', image: '', location: '' });
+    }, 200);
+  };
+
+  const handleSaveItem = async (e) => {
+    e.preventDefault();
+    if (!newItem.name.trim() || !user || !listId) return;
+
+    setIsSaving(true);
+    try {
+      if (editingItemId) {
+        const itemRef = doc(db, 'artifacts', appId, 'public', 'data', `list_${listId}`, editingItemId);
+        await updateDoc(itemRef, { ...newItem });
+      } else {
+        const newId = Date.now().toString();
+        const itemData = { ...newItem, createdAt: new Date().toISOString() };
+        const itemRef = doc(db, 'artifacts', appId, 'public', 'data', `list_${listId}`, newId);
+        await setDoc(itemRef, itemData);
+      }
+      closeModal();
+    } catch (error) {
+      console.error("Error saving document: ", error);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleDeleteItem = async (id) => {
+    if (!user || !listId) return;
+    try {
+      const itemRef = doc(db, 'artifacts', appId, 'public', 'data', `list_${listId}`, id);
+      await deleteDoc(itemRef);
+    } catch (error) {
+      console.error("Error deleting document: ", error);
+    }
+  };
+
+  // --- AI 功能 ---
+  const handleAutoCategorize = async () => {
+    if (!newItem.name.trim()) return;
+    setIsAutoCategorizing(true);
+    
+    // ⚠️ 部署準備：請填入你申請的 Gemini API Key
+    const apiKey = ""; 
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+    
+    const payload = {
+      contents: [{ 
+        parts: [{ text: `你是一個分類助手。請根據物品「${newItem.name}」，從以下分類中選出最合適的一個：${categories.join(', ')}。並建議一個香港或台灣常見的實體購買地點。請嚴格使用以下 JSON 格式回傳：{"category": "分類名稱", "location": "建議地點"}` }] 
+      }],
+      generationConfig: { responseMimeType: "application/json", responseSchema: { type: "OBJECT", properties: { category: { type: "STRING" }, location: { type: "STRING" } } } }
+    };
+    
+    try {
+      const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const data = await response.json();
+      const resultText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (resultText) {
+        const result = JSON.parse(resultText);
+        setNewItem(prev => ({
+          ...prev,
+          category: result.category && categories.includes(result.category) ? result.category : prev.category,
+          location: prev.location && !prev.location ? result.location : prev.location
+        }));
+      }
+    } catch (error) { console.error("Auto categorize failed", error); } finally { setIsAutoCategorizing(false); }
+  };
+
+  const fetchListInsights = async () => {
+    if (items.length === 0) return;
+    setIsFetchingInsights(true);
+    
+    // ⚠️ 部署準備：請填入你申請的 Gemini API Key
+    const apiKey = "";
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+    
+    const itemNames = items.map(i => i.name).join('、');
+    const payload = {
+      contents: [{ parts: [{ text: `這是我目前的購物清單：${itemNames}。請扮演一位貼心的 AI 購物顧問。1. 一句話簡短評估這份清單（例如：看來你在準備去旅行！）。2. 推薦 1-2 件我也許忘記買的搭配物品。3. 給出一個簡短的省錢或購買小撇步。請用繁體中文回答，語氣活潑並加上 Emoji，重點字加上粗體。` }] }]
+    };
+
+    try {
+      const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const data = await response.json();
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (text) setListInsights(text);
+    } catch (error) { setListInsights("抱歉，目前無法獲取購物顧問的建議。"); } finally { setIsFetchingInsights(false); }
+  };
+
+  const handleCopyLink = async () => {
+    const url = window.location.href;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(url); setCopied(true); setTimeout(() => setCopied(false), 2000); return;
+      }
+    } catch (err) {}
+    const textArea = document.createElement("textarea"); textArea.value = url; textArea.style.position = "fixed"; textArea.style.left = "-9999px"; document.body.appendChild(textArea);
+    textArea.focus(); textArea.select();
+    try { document.execCommand('copy'); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch (err) {} document.body.removeChild(textArea);
+  };
+
+  const filteredItems = activeCategory === '全部' ? items : items.filter(item => item.category === activeCategory);
+
+  if (isLoading) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center text-slate-500">
+        <Loader2 className="animate-spin h-10 w-10 text-indigo-500 mb-4" />
+        <p>正在載入你的雲端購物清單...</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-800 font-sans pb-20">
+      <header className="bg-white shadow-sm sticky top-0 z-10">
+        <div className="max-w-5xl mx-auto px-4 py-4 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+          <div className="flex items-center gap-3 text-indigo-600">
+            <ShoppingCart size={28} strokeWidth={2.5} />
+            <div>
+              <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-800">智能購物清單</h1>
+              <div className="flex items-center gap-1.5 mt-0.5">
+                <Cloud size={12} className="text-emerald-500" />
+                <span className="text-xs text-slate-500">雲端同步中</span>
+              </div>
+            </div>
+          </div>
+          
+          <div className="flex items-center gap-3 w-full sm:w-auto">
+            <button onClick={handleCopyLink} className="flex items-center gap-2 bg-slate-100 hover:bg-slate-200 px-3 py-2 rounded-xl text-sm cursor-pointer transition-colors flex-1 sm:flex-none justify-center border border-slate-200" title="複製專屬網址">
+              <Hash size={14} className="text-slate-400" />
+              <span className="font-mono text-slate-700 font-semibold">{listId}</span>
+              {copied ? <Check size={14} className="text-emerald-500 ml-1" /> : <Copy size={14} className="text-indigo-500 ml-1" />}
+            </button>
+            <button onClick={openAddModal} className="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-xl font-medium transition-colors shadow-sm whitespace-nowrap">
+              <Plus size={18} /> <span className="hidden sm:inline">新增項目</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-5xl mx-auto px-4 py-8">
+        {/* 分類標籤與管理按鈕 */}
+        <div className="flex items-center justify-between mb-6 gap-4">
+          <div className="flex overflow-x-auto pb-2 gap-2 hide-scrollbar flex-1">
+            {['全部', ...categories].map(cat => (
+              <button
+                key={cat}
+                onClick={() => setActiveCategory(cat)}
+                className={`whitespace-nowrap px-5 py-2 rounded-full text-sm font-medium transition-all ${
+                  activeCategory === cat 
+                    ? 'bg-indigo-100 text-indigo-700 shadow-sm border border-indigo-200' 
+                    : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                {cat}
+              </button>
+            ))}
+          </div>
+          <button 
+            onClick={() => setIsCategoryModalOpen(true)}
+            className="flex items-center gap-1.5 px-3 py-2 text-slate-500 hover:text-indigo-600 bg-white border border-slate-200 hover:bg-indigo-50 rounded-xl transition-colors shrink-0 mb-2 shadow-sm"
+          >
+            <Settings size={16} /> <span className="hidden sm:inline text-sm font-medium">管理分類</span>
+          </button>
+        </div>
+
+        {/* AI 購物顧問區塊 */}
+        {items.length > 0 && activeCategory === '全部' && (
+          <div className="mb-8 bg-gradient-to-r from-indigo-50 to-purple-50 rounded-2xl border border-indigo-100 p-5 shadow-sm">
+            <div className="flex items-start sm:items-center justify-between flex-col sm:flex-row gap-4">
+              <div className="flex items-center gap-3 text-indigo-800">
+                <div className="bg-white p-2 rounded-xl shadow-sm text-indigo-600">
+                  <Bot size={24} />
+                </div>
+                <div>
+                  <h3 className="font-bold">✨ AI 專屬購物顧問</h3>
+                  <p className="text-sm text-indigo-600/80">讓 AI 幫你檢查清單，看看有沒有漏掉什麼！</p>
+                </div>
+              </div>
+              <button
+                onClick={fetchListInsights} disabled={isFetchingInsights}
+                className="w-full sm:w-auto px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-xl transition-colors shadow-sm disabled:opacity-70 flex items-center justify-center gap-2"
+              >
+                {isFetchingInsights ? <Loader2 size={16} className="animate-spin" /> : <Sparkles size={16} />}
+                {isFetchingInsights ? '分析中...' : listInsights ? '重新分析清單' : '分析我的清單'}
+              </button>
+            </div>
+            {listInsights && (
+              <div className="mt-4 p-4 bg-white/80 backdrop-blur-sm rounded-xl border border-indigo-100/50 text-sm text-slate-700 leading-relaxed whitespace-pre-wrap">
+                {listInsights}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 物品網格 */}
+        {filteredItems.length === 0 ? (
+          <div className="text-center py-20 bg-white rounded-2xl border border-dashed border-slate-300">
+            <ShoppingCart className="mx-auto h-12 w-12 text-slate-300 mb-4" />
+            <h3 className="text-lg font-medium text-slate-900">{items.length === 0 ? '清單是空的' : `沒有「${activeCategory}」的項目`}</h3>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            {filteredItems.map(item => (
+              <ItemCard key={item.id} item={item} onDelete={handleDeleteItem} onEdit={openEditModal} />
+            ))}
+          </div>
+        )}
+      </main>
+
+      {/* 分類管理 Modal */}
+      {isCategoryModalOpen && (
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-sm overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+            <div className="flex justify-between items-center p-5 border-b border-slate-100 bg-slate-50/50">
+              <h2 className="text-lg font-bold flex items-center gap-2 text-slate-800">
+                <Settings size={20} className="text-indigo-600" /> 管理分類
+              </h2>
+              <button onClick={() => setIsCategoryModalOpen(false)} className="text-slate-400 hover:text-slate-600 bg-white border border-slate-200 hover:bg-slate-100 rounded-full p-1.5 transition-colors">
+                <X size={18} />
+              </button>
+            </div>
+            
+            <div className="p-5 space-y-4 max-h-[50vh] overflow-y-auto">
+              {categories.map(cat => (
+                <div key={cat} className="flex items-center justify-between group py-1 border-b border-slate-100/50 last:border-0">
+                  {categoryToEdit === cat ? (
+                    <div className="flex items-center gap-2 w-full">
+                      <input 
+                        type="text" 
+                        value={editCategoryInputValue}
+                        onChange={(e) => setEditCategoryInputValue(e.target.value)}
+                        className="flex-1 px-3 py-1.5 border border-indigo-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/50"
+                        autoFocus
+                      />
+                      <button onClick={() => handleSaveEditCategory(cat)} className="p-1.5 text-emerald-600 hover:bg-emerald-50 rounded-md transition-colors">
+                        <Save size={16} />
+                      </button>
+                      <button onClick={() => setCategoryToEdit(null)} className="p-1.5 text-slate-400 hover:bg-slate-100 rounded-md transition-colors">
+                        <X size={16} />
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <span className="text-sm font-medium text-slate-700">{cat}</span>
+                      <div className="flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+                        <button onClick={() => startEditCategory(cat)} className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-md transition-colors">
+                          <Pencil size={14} />
+                        </button>
+                        <button onClick={() => handleDeleteCategory(cat)} className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md transition-colors">
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="p-5 border-t border-slate-100 bg-slate-50/50">
+              <div className="flex gap-2">
+                <input 
+                  type="text" 
+                  placeholder="輸入新分類名稱..."
+                  value={newCategoryName}
+                  onChange={(e) => setNewCategoryName(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleAddCategory()}
+                  className="flex-1 px-4 py-2 border border-slate-300 rounded-xl text-sm focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500"
+                />
+                <button onClick={handleAddCategory} disabled={!newCategoryName.trim()} className="px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded-xl hover:bg-indigo-700 disabled:opacity-50 transition-colors">
+                  新增
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 新增/編輯項目 Modal */}
+      {isModalOpen && (
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-md overflow-hidden animate-in fade-in zoom-in-95 duration-200 flex flex-col max-h-[90vh]">
+            <div className="flex justify-between items-center p-5 border-b border-slate-100 shrink-0">
+              <h2 className="text-xl font-semibold flex items-center gap-2">
+                {editingItemId ? '編輯待購項目' : '新增待購項目'}
+                {isSaving && <Loader2 size={16} className="animate-spin text-indigo-500" />}
+              </h2>
+              <button onClick={() => !isSaving && closeModal()} className="text-slate-400 hover:text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-full p-1 transition-colors disabled:opacity-50" disabled={isSaving}>
+                <X size={20} />
+              </button>
+            </div>
+            
+            <form onSubmit={handleSaveItem} className="p-5 space-y-4 overflow-y-auto">
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1">物品名稱 *</label>
+                <input type="text" required disabled={isSaving} className="w-full px-4 py-2 border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none transition-all disabled:opacity-50" value={newItem.name} onChange={e => setNewItem({...newItem, name: e.target.value})} />
+              </div>
+
+              <div>
+                <div className="flex justify-between items-end mb-1">
+                  <label className="block text-sm font-medium text-slate-700">分類</label>
+                  <button type="button" onClick={handleAutoCategorize} disabled={isAutoCategorizing || !newItem.name.trim()} className="text-xs font-medium text-indigo-600 hover:text-indigo-800 bg-indigo-50 hover:bg-indigo-100 px-2 py-1 rounded transition-colors flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed">
+                    {isAutoCategorizing ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />} ✨ 自動補全
+                  </button>
+                </div>
+                <select className="w-full px-4 py-2 border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none bg-white disabled:opacity-50" value={newItem.category} disabled={isSaving} onChange={e => setNewItem({...newItem, category: e.target.value})}>
+                  {categories.map(c => <option key={c} value={c}>{c}</option>)}
+                  {/* 若物品原本的分類被刪除了，確保下拉選單能顯示目前的未分類值 */}
+                  {!categories.includes(newItem.category) && <option value={newItem.category}>{newItem.category}</option>}
+                </select>
+              </div>
+
+              <div className="space-y-3 pt-2 border-t border-slate-100">
+                <label className="block text-sm font-medium text-slate-700">商品圖片或截圖</label>
+                <div className="flex items-center gap-3">
+                  <label className={`cursor-pointer flex items-center justify-center w-full px-4 py-3 border-2 border-dashed border-slate-300 rounded-xl hover:bg-slate-50 hover:border-indigo-400 transition-colors text-slate-600 ${isSaving ? 'opacity-50 pointer-events-none' : ''}`}>
+                    <ImageIcon size={20} className="mr-2 text-slate-400" /> <span className="text-sm">上傳截圖</span>
+                    <input type="file" accept="image/*" className="hidden" onChange={handleImageUpload} disabled={isSaving} />
+                  </label>
+                </div>
+                {newItem.image && (
+                  <div className="relative mt-2 rounded-lg overflow-hidden border border-slate-200 bg-slate-50 h-32 flex items-center justify-center">
+                     <img src={newItem.image} alt="Preview" className="max-w-full max-h-full object-contain" />
+                     <button type="button" onClick={() => setNewItem({...newItem, image: ''})} className="absolute top-1 right-1 bg-slate-900/50 hover:bg-red-500 text-white p-1.5 rounded-full shadow-md backdrop-blur-sm transition-colors" disabled={isSaving}>
+                        <X size={14} />
+                     </button>
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1 flex items-center gap-1"><LinkIcon size={16} /> 購買連結</label>
+                <input type="url" disabled={isSaving} className="w-full px-4 py-2 border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none disabled:opacity-50" value={newItem.link} onChange={e => setNewItem({...newItem, link: e.target.value})} />
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1 flex items-center gap-1"><MapPin size={16} /> 實體購買地點</label>
+                <input type="text" disabled={isSaving} className="w-full px-4 py-2 border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none disabled:opacity-50" value={newItem.location} onChange={e => setNewItem({...newItem, location: e.target.value})} />
+              </div>
+
+              <div className="pt-4 flex gap-3 shrink-0">
+                <button type="button" onClick={() => !isSaving && closeModal()} disabled={isSaving} className="flex-1 px-4 py-2.5 border border-slate-300 text-slate-700 rounded-xl hover:bg-slate-50 font-medium transition-colors disabled:opacity-50">取消</button>
+                <button type="submit" disabled={isSaving} className="flex-1 px-4 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 font-medium transition-colors shadow-sm disabled:opacity-70 flex items-center justify-center gap-2">
+                  {isSaving && <Loader2 size={18} className="animate-spin" />} {isSaving ? '儲存中...' : (editingItemId ? '儲存修改' : '加入清單')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ItemCard({ item, onDelete, onEdit }) {
+  const [showMap, setShowMap] = useState(false);
+  const [aiOpinion, setAiOpinion] = useState(null);
+  const [isFetchingAI, setIsFetchingAI] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  const handleDelete = async () => { setIsDeleting(true); await onDelete(item.id); };
+
+  const fetchAIOpinion = async () => {
+    if (aiOpinion) return; 
+    setIsFetchingAI(true); setAiOpinion(null);
+    // ⚠️ 部署準備：請填入你申請的 Gemini API Key
+    const apiKey = ""; 
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+    const payload = { contents: [{ parts: [{ text: `請搜尋網上關於「${item.name}」的評價、優缺點或購買建議。請用繁體中文回答，使用列點方式，保持簡短精煉（約100字內）。` }] }], tools: [{ "google_search": {} }] };
+    let attempt = 0; let delay = 1000;
+    while (attempt < 3) { 
+      try {
+        const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        if (!response.ok) throw new Error(`狀態碼 ${response.status}`);
+        const data = await response.json();
+        const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (text) { setAiOpinion(text); } else { setAiOpinion("抱歉，AI 暫時找不到相關的具體評價。"); } break; 
+      } catch (error) { attempt++; if (attempt >= 3) { setAiOpinion(`API 發生錯誤: ${error.message}`); } else { await new Promise(resolve => setTimeout(resolve, delay)); delay *= 2; } }
+    }
+    setIsFetchingAI(false);
+  };
+
+  return (
+    <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden hover:shadow-md transition-shadow flex flex-col h-full relative group">
+      {item.image ? (
+        <div className="h-48 w-full bg-slate-100 overflow-hidden border-b border-slate-100 relative">
+          <img src={item.image} alt={item.name} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" />
+        </div>
+      ) : (
+        <div className="h-32 w-full bg-gradient-to-br from-indigo-50 to-purple-50 flex items-center justify-center border-b border-slate-100">
+          <ImageIcon size={40} className="text-indigo-200" />
+        </div>
+      )}
+
+      <div className="p-5 flex-1 flex flex-col">
+        <div className="flex justify-between items-start mb-2 gap-2">
+          <h3 className="text-lg font-bold text-slate-800 line-clamp-2 leading-tight">{item.name}</h3>
+          <div className="flex gap-1 shrink-0">
+            <button onClick={() => onEdit(item)} className="text-slate-300 hover:text-indigo-500 hover:bg-indigo-50 rounded-full transition-colors p-1.5"><Pencil size={18} /></button>
+            <button onClick={handleDelete} disabled={isDeleting} className="text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-full transition-colors p-1.5 disabled:opacity-50">
+              {isDeleting ? <Loader2 size={18} className="animate-spin" /> : <Trash2 size={18} />}
+            </button>
+          </div>
+        </div>
+        
+        <div className="flex items-center gap-2 mb-4 flex-wrap">
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-slate-100 text-slate-600"><Tag size={12} /> {item.category}</span>
+          {item.link && <a href={item.link} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-800 bg-blue-50 hover:bg-blue-100 px-2.5 py-1 rounded-md transition-colors"><ExternalLink size={12} /> 前往購買</a>}
+        </div>
+
+        <div className="mt-auto space-y-2 pt-4 border-t border-slate-100">
+          {item.location && (
+            <button onClick={() => setShowMap(!showMap)} className={`w-full flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-colors border ${showMap ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}>
+              <MapPin size={16} className={showMap ? "text-emerald-600" : ""} /> {showMap ? '隱藏地圖' : `查看地點: ${item.location}`}
+            </button>
+          )}
+          <button onClick={fetchAIOpinion} disabled={isFetchingAI} className={`w-full flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-colors border ${aiOpinion ? 'bg-purple-50 text-purple-700 border-purple-200' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}>
+            {isFetchingAI ? <Loader2 size={16} className="animate-spin text-purple-600" /> : <Sparkles size={16} className={aiOpinion ? "text-purple-600" : "text-amber-500"} />}
+            {isFetchingAI ? 'AI 正在搜尋評價...' : aiOpinion ? '隱藏/顯示 AI 評價' : '詢問 AI 網上意見'}
+          </button>
+        </div>
+      </div>
+
+      {(showMap || aiOpinion) && (
+        <div className="bg-slate-50 border-t border-slate-200 p-4 space-y-4">
+          {showMap && item.location && (
+            <div className="rounded-xl overflow-hidden shadow-sm border border-slate-200 bg-white">
+              <div className="bg-emerald-50 px-3 py-2 border-b border-emerald-100 flex items-center justify-between text-xs font-semibold text-emerald-800">
+                <div className="flex items-center gap-2"><MapPin size={14} /> 購買地點地圖</div>
+                <a href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(item.location)}`} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 bg-white/60 hover:bg-white text-emerald-700 px-2 py-1.5 rounded-md transition-colors border border-emerald-200/50 shadow-sm" title="在 Google Maps 開啟">
+                  <ExternalLink size={12} /> <span className="hidden sm:inline">在 Maps 搜尋</span><span className="sm:hidden">開啟</span>
+                </a>
+              </div>
+              <iframe width="100%" height="200" style={{ border: 0 }} loading="lazy" allowFullScreen src={`https://maps.google.com/maps?q=${encodeURIComponent(item.location)}&t=&z=14&ie=UTF8&iwloc=&output=embed`} title={`Map for ${item.location}`}></iframe>
+            </div>
+          )}
+          {aiOpinion && (
+            <div className="rounded-xl overflow-hidden shadow-sm border border-purple-200 bg-white">
+               <div className="bg-purple-50 px-3 py-2 border-b border-purple-100 flex items-center gap-2 text-xs font-semibold text-purple-800"><Sparkles size={14} /> AI 網上評價摘要</div>
+              <div className="p-4 text-sm text-slate-700 leading-relaxed whitespace-pre-wrap">{aiOpinion}</div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
